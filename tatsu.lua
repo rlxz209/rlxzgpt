@@ -1,4 +1,4 @@
--- tatsu.lua  ·  Forest Hub 1.1
+-- tatsu.lua  ·  Forest Hub 1.2
 -- Sân thử riêng trong Roblox Studio. Tất cả thao tác chỉ áp dụng cho sân do máy chủ này tạo.
 -- Cài đặt bằng một trong hai cách dưới đây.
 --
@@ -17,9 +17,11 @@
 -- Có thể đặt thuộc tính Vector3 ForestOrigin trên ServerScriptService để chọn tâm sân đầu tiên.
 -- Dùng place thử riêng, chừa vùng trống cho mỗi sân. Tối đa 12 sân, mỗi sân rộng 192 stud.
 -- /forest mở hoặc hiện lại bảng, /forest stop dừng, /forest close thu hồi sân và trả nhân vật về.
--- Giữ TextChatService hoạt động. Không cần HTTP, khóa, cookie hoặc bật LoadStringEnabled.
+-- Người có quyền bấm Mở Forest trong ứng dụng Roblox hoặc dùng /forest nếu chat hoạt động.
+-- Cài đặt → Kiểm tra nhanh chạy 6 phép đo trên vật mẫu riêng. Không động vào vật đang chơi.
+-- Hai bản Script và LocalScript phải cùng phiên bản. Không cần HTTP hoặc mã tải từ xa.
 -- Chưa được kiểm thử trong Roblox Studio thật hoặc trên thiết bị Android.
-local Hub = { version = "1.1.0" }
+local Hub = { version = "1.2.0" }
 
 local Core, UI, SettingsManager, CleanupManager = {}, {}, {}, {}
 local ItemManager, FuelManager, TreeManager, MobManager = {}, {}, {}, {}
@@ -188,6 +190,7 @@ local rows = {
     { 9, "t", "fog", "Bỏ sương", "No Fog", {} },
     { 9, "t", "fps", "Giảm hiệu ứng", "FPS Optimization", {} },
     { 9, "a", "restore", "Khôi phục nhân vật", "Restore defaults", {} },
+    { 10, "a", "check", "Kiểm tra nhanh", "Run server checks", {} },
     { 10, "a", "save", "Lưu trong phiên", "Save config", {} },
     { 10, "a", "load", "Nạp cấu hình", "Load config", {} },
     { 10, "t", "notify", "Thông báo", "Notifications", {} },
@@ -294,6 +297,9 @@ local function valid(s, e)
         and s.entities[e.id] == e
 end
 local function point(s)
+    if s.reference and s.reference.Parent == s.world then
+        return s.reference.Position
+    end
     if s.root and s.root.Parent and s.hum and s.hum.Parent and s.hum.Health > 0 then
         return s.root.Position
     end
@@ -632,7 +638,17 @@ function ItemManager.bring(s, group, dest, automatic)
         local good = matches(s, e, group) and d <= s.cfg.radius
         return good, (group == "Fuel" and e.kind == s.cfg.priority) and -1 or 0
     end)
-    local rec = { found = #list, sent = 0, done = 0, failed = 0, skip = 0, dest = dest, group = group }
+    s.batchNumber = (s.batchNumber or 0) + 1
+    local rec = {
+        id = s.batchNumber,
+        found = #list,
+        sent = 0,
+        done = 0,
+        failed = 0,
+        skip = 0,
+        dest = dest,
+        group = group,
+    }
     local pending = 0
     local used = {}
     for _, e in pairs(s.entities) do
@@ -675,32 +691,36 @@ function ItemManager.bring(s, group, dest, automatic)
             break
         end
         local e = row.obj
+        local state = e.part:GetAttribute("DeliveryState")
+        local retry = state == "Failed" or state == "Canceled"
         if
             not e.pending
-            and ((e.part.Position - center).Magnitude > 8 or not closeXZ(e.part.Position, center, 7))
+            and (retry or (e.part.Position - center).Magnitude > 8 or not closeXZ(e.part.Position, center, 7))
         then
             local base = nextSlot()
             if not base then
                 break
             end
             local goal = base + V(0, e.part.Size.Y / 2, 0)
+            local previous = e.part.Position
+            e.part:SetAttribute("Delivered", nil)
+            e.part:SetAttribute("DeliveryState", "Pending")
+            e.part:SetAttribute("BatchId", rec.id)
             e.part.Position = goal
             table.insert(used, goal)
             e.pending = true
             rec.sent += 1
             pending += 1
-            table.insert(
-                s.pending,
-                {
-                    obj = e,
-                    goal = goal,
-                    center = center,
-                    receipt = rec,
-                    check = s.clock + 0.20,
-                    epoch = s.epoch,
-                    auto = automatic,
-                }
-            )
+            table.insert(s.pending, {
+                obj = e,
+                previous = previous,
+                goal = goal,
+                center = center,
+                receipt = rec,
+                check = s.clock + 0.20,
+                epoch = s.epoch,
+                auto = automatic,
+            })
         end
     end
     rec.skip = rec.found - rec.sent
@@ -714,6 +734,18 @@ function ItemManager.bring(s, group, dest, automatic)
         return "Không có vật phù hợp", true
     end
     return "Đã gần đích, đang chuyển hoặc hết chỗ", true
+end
+-- Only undo a transfer if this exact part is still at the slot assigned by this batch.
+local function undoTransfer(s, t, state)
+    local e = t.obj
+    if not valid(s, e) or e.part:GetAttribute("BatchId") ~= t.receipt.id then
+        return
+    end
+    if (e.part.Position - t.goal).Magnitude <= 0.25 then
+        e.part.Position = t.previous
+    end
+    e.part:SetAttribute("Delivered", nil)
+    e.part:SetAttribute("DeliveryState", state)
 end
 function ItemManager.verify(s)
     for i = #s.pending, 1, -1 do
@@ -729,6 +761,8 @@ function ItemManager.verify(s)
             -- Player destination is a snapshot. A stationary site must still be present.
             local target = r.dest == "Player" and t.center or ref
             local ok = valid(s, e)
+                and e.part:GetAttribute("BatchId") == r.id
+                and e.part:GetAttribute("DeliveryState") == "Pending"
                 and target
                 and (e.part.Position - t.goal).Magnitude <= 0.25
                 and (e.part.Position - target).Magnitude <= 8
@@ -737,12 +771,25 @@ function ItemManager.verify(s)
                 r.done += 1
                 s.totals.done += 1
                 e.part:SetAttribute("Delivered", r.dest)
+                e.part:SetAttribute("DeliveryState", "Confirmed")
             else
+                undoTransfer(s, t, "Failed")
                 r.failed += 1
                 s.totals.failed += 1
             end
             if r.done + r.failed == r.sent then
-                local msg = "Đã tới " .. r.done .. "/" .. r.sent .. " · lỗi " .. r.failed
+                local msg = "#"
+                    .. r.id
+                    .. " · "
+                    .. (names[r.dest] or r.dest)
+                    .. " · tới "
+                    .. r.done
+                    .. "/"
+                    .. r.sent
+                    .. " · lỗi "
+                    .. r.failed
+                s.lastBatch = msg
+                s.dirty = true
                 if t.auto then
                     s.status.bringFuel = msg
                 end
@@ -779,6 +826,7 @@ function ItemManager.cancel(s)
     s.epoch += 1
     for _, t in ipairs(s.pending) do
         t.obj.pending = nil
+        undoTransfer(s, t, "Canceled")
         local r = t.receipt
         r.canceled = (r.canceled or 0) + 1
     end
@@ -812,7 +860,12 @@ function FuelManager.feed(s)
     end
     for _, k in ipairs({ s.cfg.priority, "Coal", "Log", "Canister", "Biofuel" }) do
         local fuel = near(s, function(e, d)
-            return e.role == "Item" and e.kind == k and not e.pending and d <= 7
+            local state = e.part:GetAttribute("DeliveryState")
+            return e.role == "Item"
+                and e.kind == k
+                and not e.pending
+                and d <= 7
+                and (state == nil or state == "Confirmed")
         end, fire)
         if fuel or s.bag[k] > 0 then
             if fuel then
@@ -1398,7 +1451,198 @@ local function job(s, entry)
         note(s, key .. " · " .. string.sub(tostring(result), 1, 112), true)
     end
 end
+-- Server diagnostics use a separate folder of registered parts. The reference part is
+-- stationary so an operator can move about without changing a distance measurement.
+local Checks = {}
+local function finishProbe(s, reason)
+    local test = s.probe
+    if not test then
+        return
+    end
+    s.probe = nil
+    test.q.world:Destroy()
+    local lines = test.lines
+    local summary = reason or ("Đạt %d/6"):format(test.pass)
+    s.checkReport = summary .. (#lines > 0 and ("\n" .. table.concat(lines, "\n")) or "")
+    s.dirty = true
+    if not reason then
+        note(s, summary .. " · xem Cài đặt", test.pass ~= 6)
+    end
+end
+local function record(test, label, ok, detail)
+    if ok then
+        test.pass += 1
+    end
+    table.insert(test.lines, (ok and "PASS" or "FAIL") .. " · " .. label .. " · " .. detail)
+end
+local function runOnce(q, key)
+    for _, entry in ipairs(jobs) do
+        if entry[1] == key then
+            q.cfg[key] = true
+            job(q, entry)
+            q.cfg[key] = false
+            return
+        end
+    end
+    error("Thiếu tác vụ " .. key)
+end
+local function sampleHit(q, tree)
+    if tree then
+        TreeManager.strike(q, false)
+    else
+        CombatManager.strike(q, false, false)
+    end
+end
+local function beginBoxTest(q, e, tree)
+    local key = tree and "treeBox" or "mobBox"
+    local hp = e.hp
+    local original = e.box.Size
+    sampleHit(q, tree)
+    local missed = e.hp == hp
+    q.cfg[key] = true
+    CombatManager.boxes(q)
+    sampleHit(q, tree)
+    local hit = e.hp < hp and e.part:GetAttribute("HP") == e.hp and e.box.Size.X == 12
+    q.cfg[key] = false
+    CombatManager.boxes(q)
+    return { obj = e, hp = e.hp, ok = missed and hit and e.box.Size == original, tree = tree }
+end
+local function checkRestored(test, b)
+    local e = b.obj
+    sampleHit(test.q, b.tree)
+    local ok = b.ok and e.hp == b.hp and e.box.Size == e.original and e.box:GetAttribute("Expanded") == false
+    record(
+        test,
+        b.tree and "Hitbox cây" or "Hitbox quái",
+        ok,
+        ok and "trúng rồi hoàn nguyên" or "kiểm tra tầm và HP"
+    )
+end
+local function stepProbe(s)
+    local t = s.probe
+    if not t then
+        return
+    end
+    local q = t.q
+    q.clock = s.clock - t.started
+    if not q.world.Parent or q.clock > 8 then
+        finishProbe(s, "Đã ngắt kiểm tra")
+        return
+    end
+    if q.clock < t.next then
+        return
+    end
+    ItemManager.verify(q)
+    if t.stage == 1 then
+        local r = q.receipts
+        local ok = r.done == 1
+            and r.sent == 1
+            and r.failed == 0
+            and valid(q, t.coal)
+            and t.coal.part:GetAttribute("Delivered") == "Campfire"
+            and valid(q, t.ore)
+            and t.ore.part.Position == t.originalOre
+            and not t.berry.part:GetAttribute("Delivered")
+        record(t, "Mang nhiên liệu", ok, r.done .. "/1 than")
+        local before = q.heat
+        runOnce(q, "fuelFire")
+        local fed = ok
+            and q.heat == before + groups.Fuel.Coal
+            and q.sites.Campfire.part:GetAttribute("Fuel") == q.heat
+            and not valid(q, t.coal)
+        record(t, "Tự nạp lửa", fed, before .. " → " .. q.heat)
+        ItemManager.bring(q, "All", "Campfire", false)
+        t.stage = 2
+        t.next = q.clock + 0.30
+    elseif t.stage == 2 then
+        local r = q.receipts
+        local ok = r.sent == 2
+            and r.done == 2
+            and r.failed == 0
+            and t.ore.part:GetAttribute("Delivered") == "Campfire"
+            and t.berry.part:GetAttribute("Delivered") == "Campfire"
+            and t.ore.part.Position ~= t.originalOre
+        record(t, "Mang tất cả", ok, r.done .. "/2 vật")
+        q.cfg.treeRange = 3
+        q.cfg.reach = 3
+        q.cfg.mobSize = 12
+        q.cfg.treeSize = 12
+        q.cfg.delay = 600
+        local tree = World.add(q, "Tree", "Pine", q.origin + V(8, 0, 0))
+        local mob = World.add(q, "Mob", "Wolf", q.origin + V(-8, 0, 0))
+        t.tree = beginBoxTest(q, tree, true)
+        t.mob = beginBoxTest(q, mob, false)
+        t.stage = 3
+        t.next = q.clock + 0.75
+    elseif t.stage == 3 then
+        checkRestored(t, t.tree)
+        checkRestored(t, t.mob)
+        q.cfg.treeRange = 12
+        runOnce(q, "autoChop")
+        t.stage = 4
+        t.next = q.clock + 0.8
+    else
+        runOnce(q, "autoChop")
+        local c = ItemManager.counts(q)
+        local ok = t.tree.obj.hp == 0
+            and not t.tree.obj.part.Parent
+            and not t.tree.obj.box.Parent
+            and c.Log == 2
+            and c.Seed == 1
+        record(t, "Tự chặt", ok, ("%d gỗ, %d mầm"):format(c.Log or 0, c.Seed or 0))
+        finishProbe(s)
+        return
+    end
+    s.checkReport = "Đang kiểm tra · " .. #t.lines .. "/6\n" .. table.concat(t.lines, "\n")
+    s.dirty = true
+end
+function Checks.start(s)
+    if s.probe then
+        return "Đang kiểm tra"
+    end
+    if s.clock < (s.nextCheck or 0) then
+        return "Chờ 10 giây giữa hai lần thử"
+    end
+    if not inside(s, point(s)) then
+        return "Chờ nhân vật trong sân", false
+    end
+    s.nextCheck = s.clock + 10
+    local q = Core.new(s.world, s.origin + V(-52, 0, 59), "TatsuDiagnostics")
+    local t = { q = q, started = s.clock, stage = 1, next = 0.30, lines = {}, pass = 0 }
+    s.probe = t
+    local ok, err = pcall(function()
+        q.reference = part(q.world, "Reference", q.origin + V(0, 3, 0), V(1, 1, 1), stone, false)
+        q.reference.Transparency = 1
+        World.add(q, "Site", "Campfire", q.origin + V(0, 0, 12))
+        FuelManager.sync(q)
+        t.coal = World.add(q, "Item", "Coal", q.origin + V(3, 0, -10))
+        t.ore = World.add(q, "Item", "Ore", q.origin + V(-3, 0, -10))
+        t.berry = World.add(q, "Item", "Berry", q.origin + V(-6, 0, -10))
+        t.originalOre = t.ore.part.Position
+        ItemManager.bring(q, "Fuel", "Campfire", false)
+    end)
+    if not ok then
+        finishProbe(s, "Lỗi khởi tạo kiểm tra")
+        warn("Tatsu QA", err)
+        return "Không tạo được khu kiểm tra", false
+    end
+    s.checkReport = "Đang kiểm tra · 0/6"
+    return "Đang kiểm tra 6 thao tác"
+end
+function Checks.update(s)
+    if not s.probe then
+        return
+    end
+    local ok, err = pcall(stepProbe, s)
+    if not ok then
+        finishProbe(s, "Lỗi kiểm tra · chưa hoàn tất")
+        warn("Tatsu QA", err)
+        note(s, "Lỗi kiểm tra · xem Output", true)
+    end
+end
+
 function SettingsManager.stop(s)
+    finishProbe(s, "Đã hủy kiểm tra")
     ItemManager.cancel(s)
     table.clear(s.due)
     table.clear(s.status)
@@ -1432,6 +1676,9 @@ function Core.destroy(s)
     s.hum = nil
 end
 local function issue(s, key)
+    if key == "check" then
+        return Checks.start(s)
+    end
     if key == "save" then
         s.saved = table.clone(s.cfg)
         return "Đã lưu trong phiên"
@@ -1613,6 +1860,7 @@ function Core.tick(s, dt)
     end
     s.clock += dt
     Avatar.step(s)
+    Checks.update(s)
     ItemManager.verify(s)
     if s.paused then
         return
@@ -1663,6 +1911,8 @@ function Core.snapshot(s)
         lock = s.lock,
         day = s.elapsed % 135 < 90,
         stats = table.clone(r),
+        checkReport = s.checkReport or "Chưa chạy · 6 phép thử trên vật mẫu",
+        lastBatch = s.lastBatch or "",
         total = s.totals.done,
         failed = s.totals.failed,
         pending = #s.pending,
@@ -1675,7 +1925,7 @@ function Core.snapshot(s)
     }
 end
 
--- Only a server-side chat command may create a session. The RemoteEvent cannot grant access.
+-- Both the chat command and mobile entry point use the same server-side permission check.
 local function plotName(id)
     return "ForestLab_" .. tostring(id)
 end
@@ -1726,6 +1976,7 @@ function Hub.startServer()
     if serverRunning or rs:FindFirstChild(CHANNEL) then
         return nil, "Forest Hub is already running"
     end
+    local chatAvailable = true
     for _, command in ipairs(chat:GetChildren()) do
         if
             command:IsA("TextChatCommand")
@@ -1734,14 +1985,34 @@ function Hub.startServer()
                 or (command.SecondaryAlias or ""):lower() == "/forest"
             )
         then
-            return nil, "Đã có lệnh /forest trong TextChatService"
+            warn("Tatsu · Lệnh /forest đã được sử dụng. Hãy bấm Mở Forest.")
+            chatAvailable = false
+            break
         end
     end
     local life = CleanupManager.new()
     local sessions, slots, limits = {}, {}, {}
     local bus = make("RemoteEvent", rs, { Name = CHANNEL })
-    local command =
-        make("TextChatCommand", chat, { Name = "TatsuForestCommand", PrimaryAlias = "/forest", Enabled = true })
+    local command = chatAvailable
+            and make(
+                "TextChatCommand",
+                chat,
+                { Name = "TatsuForestCommand", PrimaryAlias = "/forest", Enabled = true }
+            )
+        or nil
+    local syncLimits = {}
+    local function grant(plr)
+        local ok = plr.Parent == players and permitted(run, plr, settings)
+        if plr.Parent == players then
+            bus:FireClient(plr, "access", ok, Hub.version)
+        end
+        return ok
+    end
+    local function notice(plr, text)
+        if bus.Parent and plr.Parent == players then
+            bus:FireClient(plr, "notice", text)
+        end
+    end
     serverRunning = true
     local function dispose(plr, notify)
         local s = sessions[plr]
@@ -1779,12 +2050,12 @@ function Hub.startServer()
         end
         local tag = plotName(plr.UserId)
         if workspace:FindFirstChild(tag) then
-            warn("Tatsu · Tên sân đã được dùng", tag)
+            notice(plr, "Tên sân đã được dùng. Báo quản trị viên kiểm tra Workspace.")
             return
         end
         local slot, where = reserve()
         if not slot then
-            warn("Tatsu · Không còn chỗ đặt sân trống")
+            notice(plr, "Không còn chỗ đặt sân. Hãy thử lại sau.")
             return
         end
         local s = Core.new(workspace, where, tag)
@@ -1796,9 +2067,29 @@ function Hub.startServer()
         if not ok then
             warn("Tatsu · Lỗi tạo sân", err)
             dispose(plr, true)
+            notice(plr, "Không tạo được sân. Xem Output máy chủ.")
             return
         end
         bus:FireClient(plr, "open")
+    end
+    local function launch(plr)
+        if life.closed or not plr or plr.Parent ~= players then
+            return
+        end
+        limits[plr] = limits[plr] or {}
+        if not allow(limits[plr], os.clock(), 1, 3) then
+            return
+        end
+        if not permitted(run, plr, settings) then
+            dispose(plr, true)
+            return
+        end
+        local ok, err = pcall(attach, plr)
+        if not ok then
+            warn("Tatsu · Lỗi mở", err)
+            dispose(plr, true)
+            notice(plr, "Không mở được sân. Xem Output máy chủ.")
+        end
     end
     local function handleCommand(source, raw)
         if life.closed or not source or type(raw) ~= "string" or #raw > 64 then
@@ -1822,17 +2113,15 @@ function Hub.startServer()
                 s.dirty = true
             end
         elseif text == "/forest" then
-            limits[plr] = limits[plr] or {}
-            if not allow(limits[plr], os.clock(), 1, 3) then
-                return
-            end
-            attach(plr)
+            launch(plr)
         end
     end
-    CleanupManager.on(life, command.Triggered, handleCommand)
+    if command then
+        CleanupManager.on(life, command.Triggered, handleCommand)
+    end
     local function recheck()
-        for plr in pairs(table.clone(sessions)) do
-            if not permitted(run, plr, settings) then
+        for _, plr in ipairs(players:GetPlayers()) do
+            if not grant(plr) then
                 dispose(plr, true)
             end
         end
@@ -1850,6 +2139,25 @@ function Hub.startServer()
         if type(cmd) ~= "string" or #cmd > 12 then
             return
         end
+        if life.closed or plr.Parent ~= players then
+            return
+        end
+        if cmd == "launch" then
+            if key == Hub.version then
+                launch(plr)
+            end
+            return
+        end
+        if cmd == "sync" then
+            syncLimits[plr] = syncLimits[plr] or {}
+            if not allow(syncLimits[plr], os.clock(), 1, 2) then
+                return
+            end
+            if grant(plr) and sessions[plr] then
+                bus:FireClient(plr, "open")
+            end
+            return
+        end
         local s = sessions[plr]
         if not s or s.closed then
             return
@@ -1858,13 +2166,12 @@ function Hub.startServer()
             dispose(plr, true)
             return
         end
-        if cmd == "sync" then
-            if allow(s.infoBucket, s.clock, 1, 2) then
-                bus:FireClient(plr, "open")
-            end
-            return
-        end
         if cmd == "hello" then
+            if key ~= Hub.version then
+                dispose(plr, true)
+                notice(plr, "Cần cùng phiên bản máy chủ và giao diện.")
+                return
+            end
             if allow(s.infoBucket, s.clock, 1, 2) then
                 s.ready = true
                 emit(plr, s)
@@ -1915,6 +2222,7 @@ function Hub.startServer()
     end
     CleanupManager.on(life, players.PlayerRemoving, function(plr)
         limits[plr] = nil
+        syncLimits[plr] = nil
         dispose(plr, false)
     end)
     CleanupManager.on(life, bus.OnServerEvent, receive)
@@ -1928,6 +2236,7 @@ function Hub.startServer()
             s.clock += dt
             if s.clock >= 20 then
                 dispose(plr, true)
+                notice(plr, "Hết giờ kết nối. Kiểm tra LocalScript rồi mở lại.")
             end
             return
         end
@@ -1959,6 +2268,7 @@ function Hub.startServer()
             if not ok then
                 warn("Forest session halted", err)
                 dispose(plr, true)
+                notice(plr, "Sân thử đã ngừng do lỗi. Xem Output trên máy chủ.")
             end
         end
     end)
@@ -1971,7 +2281,10 @@ function Hub.startServer()
             dispose(plr, true)
         end
         table.clear(limits)
-        command:Destroy()
+        table.clear(syncLimits)
+        if command then
+            command:Destroy()
+        end
         bus:Destroy()
         serverRunning = false
     end
@@ -2026,16 +2339,12 @@ function ESPManager.refresh(u)
                 and (o.Position - root.Position).Magnitude <= c.espRange
             then
                 if not u.outlines[o] or not u.outlines[o].Parent then
-                    u.outlines[o] = make(
-                        "SelectionBox",
-                        u.gui,
-                        {
-                            Adornee = o,
-                            Color3 = rgb(101, 222, 162),
-                            LineThickness = 0.045,
-                            SurfaceTransparency = 0.96,
-                        }
-                    )
+                    u.outlines[o] = make("SelectionBox", u.gui, {
+                        Adornee = o,
+                        Color3 = rgb(101, 222, 162),
+                        LineThickness = 0.045,
+                        SurfaceTransparency = 0.96,
+                    })
                 end
                 boxes[o] = true
             elseif role and labelColors[role] then
@@ -2371,7 +2680,7 @@ local function detail(u)
             d.total,
             d.pending,
             d.failed
-        )
+        ) .. (d.lastBatch ~= "" and ("\nLượt đã kiểm tra  " .. d.lastBatch) or "")
     elseif u.tab == 2 then
         return "Khung xanh minh họa vùng chặt. Kiểm tra HP của cây ở máy chủ. Cây con mọc sau 6 giây.\n"
             .. d.bag
@@ -2400,11 +2709,11 @@ local function detail(u)
     elseif u.tab == 9 then
         return "Khi bay, dùng cần di chuyển và thanh độ cao. Xuyên tường chỉ áp dụng với các tường thử."
     else
-        return ("Tác vụ %d  ·  Đối tượng %d  ·  %s\n%s\nSân thử riêng · /forest close để thoát. Chưa thử trên Android.\nLỗi gần nhất  %s"):format(
+        return ("Forest %s   ·   %d tác vụ   ·   %s\n%s\nLỗi gần nhất  %s"):format(
+            Hub.version,
             d.active,
-            d.registered,
-            d.saved and "Đã lưu" or "Chưa lưu",
-            "Cấu hình chỉ giữ trong phiên.",
+            d.saved and "Đã lưu trong phiên" or "Chưa lưu",
+            d.checkReport,
             d.lastError ~= "" and d.lastError or "Không có"
         )
     end
@@ -2756,7 +3065,7 @@ local function openPanel(pg, bus)
                 close()
             elseif u.clock >= u.helloAt then
                 u.helloAt = u.clock + 2
-                bus:FireServer("hello")
+                bus:FireServer("hello", Hub.version)
             end
             return
         end
@@ -2798,7 +3107,7 @@ local function openPanel(pg, bus)
     CleanupManager.on(u.life, run.Heartbeat, function(dt)
         guarded(update, dt)
     end)
-    bus:FireServer("hello")
+    bus:FireServer("hello", Hub.version)
     local function show()
         if not u.closed and u.win then
             u.win.Visible = true
@@ -2806,6 +3115,69 @@ local function openPanel(pg, bus)
         end
     end
     return close, show
+end
+
+-- Shown only after this client has received permission from the server.
+local function mountLauncher(pg, bus, life)
+    local gui = make("ScreenGui", pg, {
+        Name = "TatsuLauncher",
+        ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets,
+        DisplayOrder = 10,
+        ResetOnSpawn = false,
+        Enabled = false,
+    })
+    local launch = button(gui, "▲  Mở Forest", offset(126, 46), rect(1, -137, 0, 12), palette.Fern, dark, 14)
+    launch.Name = "OpenForest"
+    local tip = label(gui, "", rect(1, -22, 0, 50), offset(11, 63), 13, white)
+    tip.Name = "Message"
+    tip.BackgroundTransparency = 0.07
+    tip.BackgroundColor3 = panel
+    tip.TextXAlignment = Enum.TextXAlignment.Center
+    tip.Visible = false
+    corner(tip, 8)
+    local granted = false
+    local busy = false
+    local compatible = true
+    local nextTap = 0
+    local function refresh()
+        gui.Enabled = granted and not busy
+        launch.Text = compatible and "▲  Mở Forest" or "Khác phiên bản"
+    end
+    local function status(op, value, version)
+        if op == "access" then
+            granted = value == true
+            compatible = not version or version == Hub.version
+            if not compatible then
+                tip.Text = "Cập nhật cả hai script lên cùng phiên bản."
+                tip.Visible = true
+            elseif not granted then
+                tip.Visible = false
+            end
+        elseif op == "open" then
+            busy = true
+            tip.Visible = false
+        elseif op == "closed" then
+            busy = false
+        elseif op == "notice" and type(value) == "string" then
+            busy = false
+            tip.Text = value
+            tip.Visible = true
+        end
+        refresh()
+    end
+    CleanupManager.add(life, function()
+        gui:Destroy()
+    end)
+    CleanupManager.on(life, launch.Activated, function()
+        if life.closed or not granted or busy or not compatible or os.clock() < nextTap then
+            return
+        end
+        nextTap = os.clock() + 0.7
+        tip.Text = "Đang yêu cầu sân thử…"
+        tip.Visible = true
+        bus:FireServer("launch", Hub.version)
+    end)
+    return status
 end
 
 -- The listener survives a panel unload so /forest can open a fresh, authorized session.
@@ -2830,6 +3202,11 @@ function Hub.startClient()
     started = true
     local life = CleanupManager.new()
     local clear, show
+    if pg:FindFirstChild("TatsuLauncher") then
+        started = false
+        return nil, "Đã có bộ điều khiển Forest"
+    end
+    local launcher = mountLauncher(pg, bus, life)
     local function shutdown()
         if life.closed then
             return
@@ -2844,8 +3221,20 @@ function Hub.startClient()
         clear, show = nil, nil
         started = false
     end
-    CleanupManager.on(life, bus.OnClientEvent, function(op)
-        if op ~= "open" or life.closed then
+    CleanupManager.on(life, bus.OnClientEvent, function(op, value, version)
+        if life.closed then
+            return
+        end
+        if op == "access" or op == "notice" or op == "open" or op == "closed" then
+            launcher(op, value, version)
+        end
+        if op == "closed" then
+            if clear then
+                clear()
+            end
+            clear, show = nil, nil
+        end
+        if op ~= "open" then
             return
         end
         if clientRunning and show then
@@ -2855,6 +3244,7 @@ function Hub.startClient()
         local ok, stop, reveal = pcall(openPanel, pg, bus)
         if not ok or not stop then
             warn("Tatsu", ok and reveal or stop)
+            launcher("notice", "Không mở được giao diện. Hãy thử lại.")
             bus:FireServer("press", "unload")
             return
         end
